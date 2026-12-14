@@ -39,9 +39,9 @@
             "Type": "checkbox",
             "Value": {
                 "Key": "enable_preview",
-                "Label": "预览展示全部释义",
+                "Label": "默认展示预览面板",
                 "DefaultValue": "false",
-                "Tooltip": "开启后，结果右侧会显示该缩写的全部释义和可能的结果",
+                "Tooltip": "开启后，结果右侧默认显示该缩写的全部释义和可能的结果；关闭后默认隐藏，仍可随时按 Ctrl+P 切换预览面板",
                 "Style": {}
             }
         }

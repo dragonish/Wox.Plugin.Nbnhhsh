@@ -7,15 +7,15 @@ use std::sync::Arc;
 
 use wox_plugin::{
     export_wox_plugin, Context, CopyParams, LogLevel, OpenUrlOption, PluginResult, Query,
-    QueryResponse, QueryResult, QueryResultAction, QueryResultTail, RefreshQueryParam,
-    SetSettingOption, WoxApi, WoxImage, WoxPlugin, WoxPreview,
+    QueryLayout, QueryResponse, QueryResult, QueryResultAction, QueryResultTail, RefreshQueryParam,
+    SetSettingOption, WoxApi, WoxImage, WoxPlugin,
 };
 
 use guess::{GuessSource, HttpGuessSource, HOMEPAGE};
 use model::GuessItem;
 use preview::{all_preview, parse_tran};
 
-/// 开启后会在结果右侧的预览面板列出该缩写的全部释义。
+/// 开启后默认在结果右侧展示预览面板；关闭时预览仍可通过 Ctrl+P 打开。
 const SETTING_ENABLE_PREVIEW: &str = "enable_preview";
 
 const ICON_TRANS: &str = "images/trans.png";
@@ -47,8 +47,14 @@ struct Nbnhhsh;
 
 impl WoxPlugin for Nbnhhsh {
     fn query(&mut self, ctx: &Context, api: &WoxApi, query: Query) -> PluginResult<QueryResponse> {
-        let preview_enabled = || is_preview_enabled(ctx, api);
-        Ok(self.respond(ctx, api, &query, &HttpGuessSource, &preview_enabled))
+        let preview_visible_by_default = || is_preview_enabled(ctx, api);
+        Ok(self.respond(
+            ctx,
+            api,
+            &query,
+            &HttpGuessSource,
+            &preview_visible_by_default,
+        ))
     }
 }
 
@@ -59,7 +65,7 @@ impl Nbnhhsh {
         api: &WoxApi,
         query: &Query,
         source: &dyn GuessSource,
-        preview_enabled: &dyn Fn() -> bool,
+        preview_visible_by_default: &dyn Fn() -> bool,
     ) -> QueryResponse {
         let text = query.search.trim();
         if text.chars().count() < 2 {
@@ -88,8 +94,15 @@ impl Nbnhhsh {
             return QueryResponse::default();
         }
 
-        let enabled = preview_enabled();
-        QueryResponse::from_results(build_results(ctx, api, text, &items, enabled))
+        let visible_by_default = preview_visible_by_default();
+        let layout = if visible_by_default {
+            QueryLayout::default()
+        } else {
+            // 预览内容始终保留，仅通过列表全宽布局默认隐藏，Ctrl+P 仍可原生展开。
+            QueryLayout::default().preview_width_ratio(1.0)
+        };
+        QueryResponse::from_results(build_results(ctx, api, text, &items, visible_by_default))
+            .with_layout(layout)
     }
 }
 
@@ -122,21 +135,21 @@ fn open_url_action(ctx: &Context, api: &WoxApi, name: &str, url: String) -> Quer
     .with_default(true)
 }
 
-/// 按当前设置生成「展示/隐藏全部释义」动作，名称表示点击后的目标状态。
-fn preview_toggle_action(
+/// 按当前设置生成「默认展示/取消默认展示全部释义」动作，名称表示点击后的目标状态。
+fn preview_default_toggle_action(
     ctx: &Context,
     api: &WoxApi,
-    enabled: bool,
+    visible_by_default: bool,
     text: &str,
     items: &Arc<Vec<GuessItem>>,
 ) -> QueryResultAction {
-    let target = !enabled;
-    let name = if enabled {
-        "隐藏全部释义"
+    let target = !visible_by_default;
+    let name = if visible_by_default {
+        "取消默认展示全部释义"
     } else {
-        "展示全部释义"
+        "默认展示全部释义"
     };
-    let icon = if enabled {
+    let icon = if visible_by_default {
         WoxImage::svg(PREVIEW_HIDE_SVG)
     } else {
         WoxImage::svg(PREVIEW_SHOW_SVG)
@@ -212,7 +225,7 @@ fn build_results(
     api: &WoxApi,
     text: &str,
     items: &[GuessItem],
-    preview_enabled: bool,
+    preview_visible_by_default: bool,
 ) -> Vec<QueryResult> {
     // Wox 按 score 降序展示结果；score 相同时会再按标题码位排序，
     // 因此按接口顺序赋递减 score，把顺序编码进分数里。
@@ -223,22 +236,24 @@ fn build_results(
 
     for item in items {
         let name = item.name.as_str();
-        let preview = if preview_enabled {
-            all_preview(
-                if name.is_empty() { text } else { name },
-                &item.trans,
-                &item.inputting,
-            )
-        } else {
-            WoxPreview::default()
-        };
+        let preview = all_preview(
+            if name.is_empty() { text } else { name },
+            &item.trans,
+            &item.inputting,
+        );
 
         for tran in &item.trans {
             let (parsed, sub) = parse_tran(tran);
             let actions = vec![
                 copy_action(ctx, api, "复制", &parsed, true),
                 copy_action(ctx, api, "复制原始内容", tran, false),
-                preview_toggle_action(ctx, api, preview_enabled, text, &shared_items),
+                preview_default_toggle_action(
+                    ctx,
+                    api,
+                    preview_visible_by_default,
+                    text,
+                    &shared_items,
+                ),
             ];
             results.push(
                 QueryResult::new(parsed.as_str())
@@ -255,7 +270,13 @@ fn build_results(
         for guess in &item.inputting {
             let actions = vec![
                 copy_action(ctx, api, "复制", guess, true),
-                preview_toggle_action(ctx, api, preview_enabled, text, &shared_items),
+                preview_default_toggle_action(
+                    ctx,
+                    api,
+                    preview_visible_by_default,
+                    text,
+                    &shared_items,
+                ),
             ];
             results.push(
                 QueryResult::new(guess.as_str())
@@ -372,12 +393,13 @@ mod tests {
         let (response, reads) = run(&mut plugin, "transq1", &source, false);
         assert_eq!(reads, 1);
         assert_eq!(response.results.len(), 3);
+        assert_eq!(response.layout.result_preview_width_ratio, Some(1.0));
 
         let first = &response.results[0];
         assert_eq!(first.title, "杨洋");
         assert_eq!(first.sub_title, "");
         assert_eq!(first.score, 100);
-        assert_eq!(first.preview.preview_data, "");
+        assert!(first.preview.preview_data.contains("全部释义"));
         assert_eq!(first.tails.len(), 1);
         assert_eq!(first.tails[0].text, "ny");
         assert_eq!(
@@ -386,7 +408,7 @@ mod tests {
                 .iter()
                 .map(|action| action.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["复制", "复制原始内容", "展示全部释义"]
+            vec!["复制", "复制原始内容", "默认展示全部释义"]
         );
         assert!(first.actions[0].is_default);
         assert!(!first.actions[1].is_default);
@@ -410,11 +432,12 @@ mod tests {
     }
 
     #[test]
-    fn preview_enabled_shares_markdown_between_results() {
+    fn preview_enabled_shows_by_default_and_shares_markdown_between_results() {
         let mut plugin = Nbnhhsh;
         let source = FakeSource::ok(vec![item("yyds", &["永远的神"], &["一样的思绪"])]);
         let (response, _) = run(&mut plugin, "prevq1", &source, true);
         assert_eq!(response.results.len(), 3);
+        assert_eq!(response.layout.result_preview_width_ratio, None);
 
         let previews: Vec<_> = response
             .results
@@ -431,6 +454,27 @@ mod tests {
         assert!(previews[0].preview_data.contains("**可能的结果**"));
         assert_eq!(previews[0].scroll_position, "");
         assert_eq!(previews[0].preview_tags[0].label, "共 1 条释义");
+        assert_eq!(response.results[0].actions[2].name, "取消默认展示全部释义");
+        assert_eq!(response.results[1].actions[1].name, "取消默认展示全部释义");
+    }
+
+    #[test]
+    fn preview_disabled_still_supplies_markdown_and_hides_by_default() {
+        let mut plugin = Nbnhhsh;
+        let source = FakeSource::ok(vec![item("yyds", &["永远的神"], &["一样的思绪"])]);
+        let (response, _) = run(&mut plugin, "prevq2", &source, false);
+        assert_eq!(response.results.len(), 3);
+        assert_eq!(response.layout.result_preview_width_ratio, Some(1.0));
+        assert!(response.results[0]
+            .preview
+            .preview_data
+            .contains("全部释义"));
+        assert!(response.results[0]
+            .preview
+            .preview_data
+            .contains("**可能的结果**"));
+        assert_eq!(response.results[0].actions[2].name, "默认展示全部释义");
+        assert_eq!(response.results[1].actions[1].name, "默认展示全部释义");
     }
 
     #[test]
@@ -447,7 +491,7 @@ mod tests {
                 .iter()
                 .map(|action| action.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["复制", "展示全部释义"]
+            vec!["复制", "默认展示全部释义"]
         );
     }
 
