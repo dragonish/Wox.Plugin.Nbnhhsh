@@ -1,7 +1,10 @@
-.PHONY: help init check-init check-dev-deps install clean lint format build test package
+.PHONY: help setup clean lint format build test package pr-docs
 
 DIST_DIR := dist
-SRC_DIR := src
+WASM_TARGET := wasm32-wasip1
+WASM_FILE := target/$(WASM_TARGET)/release/plugin.wasm
+PACKAGE_NAME := wox.plugin.nbnhhsh.wox
+PR_ARGS ?=
 
 ifeq ($(OS),Windows_NT)
 SHELL := powershell.exe
@@ -13,33 +16,17 @@ endif
 
 help:
 	@echo "Available commands:"
-	@echo "  make init    - Initialize template values interactively"
-	@echo "  make install  - Install project dependencies"
+	@echo "  make setup   - Add the wasm32-wasip1 Rust target"
 	@echo "  make clean   - Clean build directory"
-	@echo "  make build   - Build project"
+	@echo "  make lint    - Run formatter check and clippy"
+	@echo "  make format  - Format Rust sources"
+	@echo "  make build   - Build the WASM plugin into dist/"
+	@echo "  make test    - Run tests"
 	@echo "  make package - Build plugin package"
+	@echo "  make pr-docs - Generate store entry and PR description in docs/"
 
-init:
-	$(PYTHON) scripts/init-wox-project.py
-
-check-init:
-	@$(PYTHON) scripts/init-wox-project.py --check-initialized
-
-check-dev-deps:
-	@uv run python -c "import importlib.util, sys; missing = [name for name in ('ruff', 'mypy') if importlib.util.find_spec(name) is None]; missing and (print('Development dependencies are not installed. Run make install first.', file=sys.stderr), print('Missing packages: ' + ', '.join(missing), file=sys.stderr), sys.exit(1))"
-
-install: check-init
-	uv sync --all-extras
-
-lint: check-init check-dev-deps
-	uv run ruff check src
-	uv run mypy src
-
-format: check-init check-dev-deps
-	uv run ruff format src
-
-test: check-init
-	uv run python -m unittest tests/test_query.py
+setup:
+	rustup target add $(WASM_TARGET)
 
 clean:
 ifeq ($(OS),Windows_NT)
@@ -47,46 +34,45 @@ ifeq ($(OS),Windows_NT)
 else
 	rm -rf $(DIST_DIR)
 endif
+	cargo clean
 
-build: lint format
+lint:
+	cargo fmt --all -- --check
+	cargo clippy --all-targets -- -D warnings
+
+format:
+	cargo fmt --all
+
+build: lint setup
+	cargo build --release --target $(WASM_TARGET)
 ifeq ($(OS),Windows_NT)
 	if (Test-Path '$(DIST_DIR)') { Remove-Item -Recurse -Force '$(DIST_DIR)' }
-	New-Item -ItemType Directory -Force -Path '$(DIST_DIR)\dependencies' | Out-Null
-	uv pip freeze | Out-File -FilePath 'requirements.txt' -Encoding ascii
-	uv pip install -r requirements.txt --target "$(DIST_DIR)\dependencies"
-	Remove-Item -Force 'requirements.txt'
-	Copy-Item '$(SRC_DIR)\*' -Destination '$(DIST_DIR)' -Recurse -Force
-	Get-ChildItem -Path '$(DIST_DIR)\dependencies' -Directory -Recurse | Where-Object { $$_.Name -like '*.dist-info' -or $$_.Name -like '*.egg-info' } | Remove-Item -Recurse -Force
-	Get-ChildItem -Path '$(DIST_DIR)\dependencies' -File -Recurse | Where-Object { $$_.Name -like '__editable__*' -or $$_.Name -eq '.lock' -or $$_.Name -like '*__mypyc*' } | Remove-Item -Force
-	Get-ChildItem -Path '$(DIST_DIR)\dependencies' -Directory -Recurse | Sort-Object FullName -Descending | Where-Object { $$_.Name -like '*mypy*' -or $$_.Name -eq 'ruff' -or $$_.Name -eq 'bin' } | Remove-Item -Recurse -Force
-	Set-Content -Path '$(DIST_DIR)\__init__.py' -Encoding ascii -Value @('import os','import sys','','# Add dependencies directory to Python path','deps_dir = os.path.join(os.path.dirname(__file__), "dependencies")','if deps_dir not in sys.path:','    sys.path.insert(0, deps_dir)','','from .nbnhhsh_main import plugin','','__all__ = ["plugin"]')
-	Copy-Item 'plugin.json' -Destination '$(DIST_DIR)\plugin.json' -Force
-	New-Item -ItemType Directory -Force -Path '$(DIST_DIR)\images' | Out-Null
-	Copy-Item 'images\*' -Destination '$(DIST_DIR)\images' -Recurse -Force
+	New-Item -ItemType Directory -Force -Path '$(DIST_DIR)' | Out-Null
+	Copy-Item '$(WASM_FILE)' -Destination '$(DIST_DIR)\plugin.wasm'
+	Copy-Item 'plugin.json' -Destination '$(DIST_DIR)\plugin.json'
+	Copy-Item 'images' -Destination '$(DIST_DIR)' -Recurse
 else
 	rm -rf $(DIST_DIR)
-	mkdir -p $(DIST_DIR)/dependencies
-	uv pip freeze > requirements.txt
-	uv pip install -r requirements.txt --target $(DIST_DIR)/dependencies
-	rm requirements.txt
-	cp -r $(SRC_DIR)/* $(DIST_DIR)/
-	find $(DIST_DIR)/dependencies \( -type d -name "*.dist-info" -o -type d -name "*.egg-info" \) -exec rm -rf {} +
-	find $(DIST_DIR)/dependencies \( -type f -name "__editable__*" -o -type f -name ".lock" \) -exec rm -f {} +
-	rm -rf $(DIST_DIR)/dependencies/*mypy* $(DIST_DIR)/dependencies/ruff $(DIST_DIR)/dependencies/bin
-	printf '%s\n' 'import os' 'import sys' '' '# Add dependencies directory to Python path' 'deps_dir = os.path.join(os.path.dirname(__file__), "dependencies")' 'if deps_dir not in sys.path:' '    sys.path.insert(0, deps_dir)' '' 'from .nbnhhsh_main import plugin' '' '__all__ = ["plugin"]' > $(DIST_DIR)/__init__.py
+	mkdir -p $(DIST_DIR)
+	cp $(WASM_FILE) $(DIST_DIR)/plugin.wasm
 	cp plugin.json $(DIST_DIR)/plugin.json
-	mkdir -p $(DIST_DIR)/images
-	cp images/* $(DIST_DIR)/images/
+	cp -r images $(DIST_DIR)/images
 endif
 
-package: check-init build
+test:
+	cargo test
+
+package: build
 ifeq ($(OS),Windows_NT)
+	if (Test-Path '$(PACKAGE_NAME)') { Remove-Item -Force '$(PACKAGE_NAME)' }
 	if (Test-Path 'wox.plugin.nbnhhsh.zip') { Remove-Item -Force 'wox.plugin.nbnhhsh.zip' }
-	if (Test-Path 'wox.plugin.nbnhhsh.wox') { Remove-Item -Force 'wox.plugin.nbnhhsh.wox' }
 	Compress-Archive -Path '$(DIST_DIR)\*' -DestinationPath 'wox.plugin.nbnhhsh.zip'
-	Move-Item 'wox.plugin.nbnhhsh.zip' 'wox.plugin.nbnhhsh.wox'
+	Move-Item 'wox.plugin.nbnhhsh.zip' '$(PACKAGE_NAME)'
 	if (Test-Path '$(DIST_DIR)') { Remove-Item -Recurse -Force '$(DIST_DIR)' }
 else
-	cd $(DIST_DIR) && zip -r "../wox.plugin.nbnhhsh.wox" .
+	cd $(DIST_DIR) && zip -r "../$(PACKAGE_NAME)" .
 	rm -rf $(DIST_DIR)
 endif
+
+pr-docs:
+	$(PYTHON) scripts/generate-store-pr.py --screenshot assets/preview.jpg $(PR_ARGS)
